@@ -7,44 +7,58 @@
 
 #import "ViewController.h"
 
-static UINavigationBarAppearance *BuildReactNativeStackHeaderAppearance(void) {
-    UINavigationBarAppearance *appearance = [UINavigationBarAppearance new];
-    [appearance configureWithOpaqueBackground];
-    appearance.backgroundColor = UIColor.systemBackgroundColor;
-    appearance.shadowColor = UIColor.separatorColor;
-    appearance.titleTextAttributes = @{
-        NSFontAttributeName: [UIFont boldSystemFontOfSize:17.0],
-        NSForegroundColorAttributeName: UIColor.labelColor,
-    };
-    return appearance;
-}
-
-static void ApplyReactNativeStackHeaderAppearance(UINavigationItem *item) {
-    UINavigationBarAppearance *appearance = BuildReactNativeStackHeaderAppearance();
-    item.standardAppearance = appearance;
-    item.compactAppearance = appearance;
-    item.scrollEdgeAppearance = [[UINavigationBarAppearance alloc] initWithBarAppearance:appearance];
-
-    if (@available(iOS 15.0, *)) {
-        item.compactScrollEdgeAppearance = [[UINavigationBarAppearance alloc] initWithBarAppearance:appearance];
-    }
-
-    item.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
-}
-
 @interface AutoFocusTextField : UITextField
 @property (nonatomic, assign) BOOL shouldAutoFocusOnMoveToWindow;
+@property (nonatomic, assign) BOOL shouldAutoFocusOnWillMoveToWindow;
+@property (nonatomic, assign) NSTimeInterval moveToWindowAutoFocusDelay;
+@property (nonatomic, copy) void (^logHandler)(NSString *message);
 @end
 
 @implementation AutoFocusTextField {
     BOOL _didMoveToWindowOnce;
+    BOOL _willMoveToWindowOnce;
+}
+
+- (void)willMoveToWindow:(UIWindow *)newWindow {
+    if (self.shouldAutoFocusOnWillMoveToWindow && !_willMoveToWindowOnce && newWindow != nil) {
+        [self becomeFirstResponder];
+    }
+
+    _willMoveToWindowOnce = YES;
+    [super willMoveToWindow:newWindow];
 }
 
 - (void)didMoveToWindow {
     [super didMoveToWindow];
 
     if (self.shouldAutoFocusOnMoveToWindow && !_didMoveToWindowOnce) {
-        [self becomeFirstResponder];
+        __weak AutoFocusTextField *weakSelf = self;
+        void (^focusBlock)(void) = ^{
+            AutoFocusTextField *strongSelf = weakSelf;
+            if (strongSelf == nil || strongSelf.window == nil) {
+                return;
+            }
+
+            if (strongSelf.logHandler) {
+                strongSelf.logHandler([NSString stringWithFormat:@"didMoveToWindow becomeFirstResponder delay=%.0fms",
+                                       strongSelf.moveToWindowAutoFocusDelay * 1000.0]);
+            }
+
+            [strongSelf becomeFirstResponder];
+        };
+
+        if (self.moveToWindowAutoFocusDelay > 0) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(self.moveToWindowAutoFocusDelay * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(),
+                           focusBlock);
+        } else if (self.moveToWindowAutoFocusDelay == 0) {
+            dispatch_async(dispatch_get_main_queue(), focusBlock);
+        } else {
+            if (self.logHandler) {
+                self.logHandler(@"didMoveToWindow becomeFirstResponder immediate");
+            }
+            [self becomeFirstResponder];
+        }
     }
 
     _didMoveToWindowOnce = YES;
@@ -54,9 +68,70 @@ static void ApplyReactNativeStackHeaderAppearance(UINavigationItem *item) {
 
 typedef NS_ENUM(NSInteger, FocusTiming) {
     FocusTimingDidMoveToWindow = 0,
-    FocusTimingViewDidAppear = 1,
-    FocusTimingNone = 2,
+    FocusTimingViewWillAppear = 1,
+    FocusTimingViewIsAppearing = 2,
+    FocusTimingViewDidAppear = 3,
+    FocusTimingWillMoveToWindow = 4,
+    FocusTimingDidMoveToWindowAsync = 5,
+    FocusTimingDidMoveToWindowDelay16 = 6,
+    FocusTimingDidMoveToWindowDelay32 = 7,
+    FocusTimingDidMoveToWindowDelay48 = 8,
+    FocusTimingNone = 9,
 };
+
+static NSString *FocusTimingDescription(FocusTiming focusTiming) {
+    switch (focusTiming) {
+        case FocusTimingDidMoveToWindow:
+            return @"didMoveToWindow immediate";
+        case FocusTimingViewWillAppear:
+            return @"viewWillAppear";
+        case FocusTimingViewIsAppearing:
+            return @"viewIsAppearing";
+        case FocusTimingViewDidAppear:
+            return @"viewDidAppear";
+        case FocusTimingWillMoveToWindow:
+            return @"willMoveToWindow";
+        case FocusTimingDidMoveToWindowAsync:
+            return @"didMoveToWindow main.async";
+        case FocusTimingDidMoveToWindowDelay16:
+            return @"didMoveToWindow 16ms";
+        case FocusTimingDidMoveToWindowDelay32:
+            return @"didMoveToWindow 32ms";
+        case FocusTimingDidMoveToWindowDelay48:
+            return @"didMoveToWindow 48ms";
+        case FocusTimingNone:
+            return @"none";
+    }
+}
+
+static NSTimeInterval DidMoveToWindowAutoFocusDelay(FocusTiming focusTiming) {
+    switch (focusTiming) {
+        case FocusTimingDidMoveToWindow:
+            return -1.0;
+        case FocusTimingDidMoveToWindowAsync:
+            return 0.0;
+        case FocusTimingDidMoveToWindowDelay16:
+            return 0.016;
+        case FocusTimingDidMoveToWindowDelay32:
+            return 0.032;
+        case FocusTimingDidMoveToWindowDelay48:
+            return 0.048;
+        case FocusTimingViewWillAppear:
+        case FocusTimingViewIsAppearing:
+        case FocusTimingViewDidAppear:
+        case FocusTimingWillMoveToWindow:
+        case FocusTimingNone:
+            return -1.0;
+    }
+}
+
+static BOOL FocusTimingUsesDidMoveToWindow(FocusTiming focusTiming) {
+    return focusTiming == FocusTimingDidMoveToWindow ||
+        focusTiming == FocusTimingDidMoveToWindowAsync ||
+        focusTiming == FocusTimingDidMoveToWindowDelay16 ||
+        focusTiming == FocusTimingDidMoveToWindowDelay32 ||
+        focusTiming == FocusTimingDidMoveToWindowDelay48;
+}
 
 @class ScreenBViewController;
 
@@ -99,14 +174,6 @@ typedef NS_ENUM(NSInteger, FocusTiming) {
     self.screensNavigationController = [[UINavigationController alloc] initWithRootViewController:screenA];
     self.screensNavigationController.delegate = self;
     self.screensNavigationController.view.translatesAutoresizingMaskIntoConstraints = NO;
-    self.screensNavigationController.navigationBar.translucent = NO;
-    self.screensNavigationController.navigationBar.prefersLargeTitles = NO;
-    self.screensNavigationController.navigationBar.standardAppearance = BuildReactNativeStackHeaderAppearance();
-    self.screensNavigationController.navigationBar.compactAppearance = BuildReactNativeStackHeaderAppearance();
-    self.screensNavigationController.navigationBar.scrollEdgeAppearance = BuildReactNativeStackHeaderAppearance();
-    if (@available(iOS 15.0, *)) {
-        self.screensNavigationController.navigationBar.compactScrollEdgeAppearance = BuildReactNativeStackHeaderAppearance();
-    }
 
     [self addChildViewController:self.screensNavigationController];
     [self.view addSubview:self.screensNavigationController.view];
@@ -178,7 +245,9 @@ typedef NS_ENUM(NSInteger, FocusTiming) {
 
     __weak ViewController *weakSelf = self;
     [coordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
-        [weakSelf appendLog:[NSString stringWithFormat:@"transition complete cancelled=%@", context.isCancelled ? @"YES" : @"NO"]];
+        [weakSelf appendLog:[NSString stringWithFormat:@"transition completion callback invoked cancelled=%@ elapsed=%.0fms",
+                             context.isCancelled ? @"YES" : @"NO",
+                             (CACurrentMediaTime() - weakSelf.transitionStartTime) * 1000.0]];
         NSUInteger sampleCount = weakSelf.transitionSamples.count;
         NSUInteger startIndex = sampleCount > 12 ? sampleCount - 12 : 0;
         for (NSUInteger index = startIndex; index < sampleCount; index++) {
@@ -216,7 +285,6 @@ typedef NS_ENUM(NSInteger, FocusTiming) {
         _focusTiming = focusTiming;
         _logHandler = [logHandler copy];
         self.title = @"ScreenA";
-        ApplyReactNativeStackHeaderAppearance(self.navigationItem);
     }
     return self;
 }
@@ -225,7 +293,6 @@ typedef NS_ENUM(NSInteger, FocusTiming) {
     [super viewDidLoad];
 
     self.view.backgroundColor = [UIColor colorWithRed:250.0 / 255.0 green:255.0 / 255.0 blue:254.0 / 255.0 alpha:1.0];
-    self.edgesForExtendedLayout = UIRectEdgeAll - UIRectEdgeTop;
 
     UIStackView *stackView = [[UIStackView alloc] initWithFrame:CGRectZero];
     stackView.translatesAutoresizingMaskIntoConstraints = NO;
@@ -247,10 +314,45 @@ typedef NS_ENUM(NSInteger, FocusTiming) {
     caption.textColor = UIColor.secondaryLabelColor;
     [stackView addArrangedSubview:caption];
 
+    UIButton *willMoveToWindowButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [willMoveToWindowButton setTitle:@"Compare: focus in willMoveToWindow" forState:UIControlStateNormal];
+    [willMoveToWindowButton addTarget:self action:@selector(pushWillMoveToWindowVariant) forControlEvents:UIControlEventTouchUpInside];
+    [stackView addArrangedSubview:willMoveToWindowButton];
+
+    UIButton *didMoveToWindowAsyncButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [didMoveToWindowAsyncButton setTitle:@"Compare: didMoveToWindow + main.async" forState:UIControlStateNormal];
+    [didMoveToWindowAsyncButton addTarget:self action:@selector(pushDidMoveToWindowAsyncVariant) forControlEvents:UIControlEventTouchUpInside];
+    [stackView addArrangedSubview:didMoveToWindowAsyncButton];
+
+    UIButton *didMoveToWindowDelay16Button = [UIButton buttonWithType:UIButtonTypeSystem];
+    [didMoveToWindowDelay16Button setTitle:@"Compare: didMoveToWindow + 16ms" forState:UIControlStateNormal];
+    [didMoveToWindowDelay16Button addTarget:self action:@selector(pushDidMoveToWindowDelay16Variant) forControlEvents:UIControlEventTouchUpInside];
+    [stackView addArrangedSubview:didMoveToWindowDelay16Button];
+
+    UIButton *didMoveToWindowDelay32Button = [UIButton buttonWithType:UIButtonTypeSystem];
+    [didMoveToWindowDelay32Button setTitle:@"Compare: didMoveToWindow + 32ms" forState:UIControlStateNormal];
+    [didMoveToWindowDelay32Button addTarget:self action:@selector(pushDidMoveToWindowDelay32Variant) forControlEvents:UIControlEventTouchUpInside];
+    [stackView addArrangedSubview:didMoveToWindowDelay32Button];
+
+    UIButton *didMoveToWindowDelay48Button = [UIButton buttonWithType:UIButtonTypeSystem];
+    [didMoveToWindowDelay48Button setTitle:@"Compare: didMoveToWindow + 48ms" forState:UIControlStateNormal];
+    [didMoveToWindowDelay48Button addTarget:self action:@selector(pushDidMoveToWindowDelay48Variant) forControlEvents:UIControlEventTouchUpInside];
+    [stackView addArrangedSubview:didMoveToWindowDelay48Button];
+
     UIButton *viewDidAppearButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [viewDidAppearButton setTitle:@"Compare: focus in viewDidAppear" forState:UIControlStateNormal];
     [viewDidAppearButton addTarget:self action:@selector(pushViewDidAppearVariant) forControlEvents:UIControlEventTouchUpInside];
     [stackView addArrangedSubview:viewDidAppearButton];
+
+    UIButton *viewIsAppearingButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [viewIsAppearingButton setTitle:@"Compare: focus in viewIsAppearing" forState:UIControlStateNormal];
+    [viewIsAppearingButton addTarget:self action:@selector(pushViewIsAppearingVariant) forControlEvents:UIControlEventTouchUpInside];
+    [stackView addArrangedSubview:viewIsAppearingButton];
+
+    UIButton *viewWillAppearButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [viewWillAppearButton setTitle:@"Compare: focus in viewWillAppear" forState:UIControlStateNormal];
+    [viewWillAppearButton addTarget:self action:@selector(pushViewWillAppearVariant) forControlEvents:UIControlEventTouchUpInside];
+    [stackView addArrangedSubview:viewWillAppearButton];
 
     UIButton *noFocusButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [noFocusButton setTitle:@"Compare: no auto focus" forState:UIControlStateNormal];
@@ -269,8 +371,36 @@ typedef NS_ENUM(NSInteger, FocusTiming) {
     [self pushScreenBWithFocusTiming:_focusTiming];
 }
 
+- (void)pushWillMoveToWindowVariant {
+    [self pushScreenBWithFocusTiming:FocusTimingWillMoveToWindow];
+}
+
+- (void)pushDidMoveToWindowAsyncVariant {
+    [self pushScreenBWithFocusTiming:FocusTimingDidMoveToWindowAsync];
+}
+
+- (void)pushDidMoveToWindowDelay16Variant {
+    [self pushScreenBWithFocusTiming:FocusTimingDidMoveToWindowDelay16];
+}
+
+- (void)pushDidMoveToWindowDelay32Variant {
+    [self pushScreenBWithFocusTiming:FocusTimingDidMoveToWindowDelay32];
+}
+
+- (void)pushDidMoveToWindowDelay48Variant {
+    [self pushScreenBWithFocusTiming:FocusTimingDidMoveToWindowDelay48];
+}
+
 - (void)pushViewDidAppearVariant {
     [self pushScreenBWithFocusTiming:FocusTimingViewDidAppear];
+}
+
+- (void)pushViewIsAppearingVariant {
+    [self pushScreenBWithFocusTiming:FocusTimingViewIsAppearing];
+}
+
+- (void)pushViewWillAppearVariant {
+    [self pushScreenBWithFocusTiming:FocusTimingViewWillAppear];
 }
 
 - (void)pushNoFocusVariant {
@@ -279,7 +409,9 @@ typedef NS_ENUM(NSInteger, FocusTiming) {
 
 - (void)pushScreenBWithFocusTiming:(FocusTiming)focusTiming {
     if (_logHandler) {
-        _logHandler([NSString stringWithFormat:@"push requested focusTiming=%ld", (long)focusTiming]);
+        _logHandler([NSString stringWithFormat:@"push requested focusTiming=%@ (%ld)",
+                     FocusTimingDescription(focusTiming),
+                     (long)focusTiming]);
     }
 
     ScreenBViewController *screenB = [[ScreenBViewController alloc] initWithFocusTiming:focusTiming logHandler:_logHandler];
@@ -299,7 +431,6 @@ typedef NS_ENUM(NSInteger, FocusTiming) {
         _focusTiming = focusTiming;
         _logHandler = [logHandler copy];
         self.title = @"ScreenB";
-        ApplyReactNativeStackHeaderAppearance(self.navigationItem);
     }
     return self;
 }
@@ -308,13 +439,15 @@ typedef NS_ENUM(NSInteger, FocusTiming) {
     [super viewDidLoad];
 
     self.view.backgroundColor = [UIColor colorWithRed:250.0 / 255.0 green:255.0 / 255.0 blue:254.0 / 255.0 alpha:1.0];
-    self.edgesForExtendedLayout = UIRectEdgeAll - UIRectEdgeTop;
 
     _textField = [[AutoFocusTextField alloc] initWithFrame:CGRectZero];
     _textField.translatesAutoresizingMaskIntoConstraints = NO;
     _textField.placeholder = @"Enter text";
     _textField.borderStyle = UITextBorderStyleRoundedRect;
-    _textField.shouldAutoFocusOnMoveToWindow = _focusTiming == FocusTimingDidMoveToWindow;
+    _textField.shouldAutoFocusOnMoveToWindow = FocusTimingUsesDidMoveToWindow(_focusTiming);
+    _textField.moveToWindowAutoFocusDelay = DidMoveToWindowAutoFocusDelay(_focusTiming);
+    _textField.shouldAutoFocusOnWillMoveToWindow = _focusTiming == FocusTimingWillMoveToWindow;
+    _textField.logHandler = _logHandler;
     [_textField addTarget:self action:@selector(textFieldDidBeginEditing:) forControlEvents:UIControlEventEditingDidBegin];
     [self.view addSubview:_textField];
 
@@ -336,10 +469,53 @@ typedef NS_ENUM(NSInteger, FocusTiming) {
     ]];
 }
 
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+
+    if (_logHandler) {
+        _logHandler([NSString stringWithFormat:@"ScreenB viewWillAppear animated=%@ focusTiming=%@",
+                     animated ? @"YES" : @"NO",
+                     FocusTimingDescription(_focusTiming)]);
+    }
+
+    if (_focusTiming == FocusTimingViewWillAppear) {
+        if (_logHandler) {
+            _logHandler(@"viewWillAppear becomeFirstResponder");
+        }
+        [_textField becomeFirstResponder];
+    }
+}
+
+- (void)viewIsAppearing:(BOOL)animated {
+    [super viewIsAppearing:animated];
+
+    if (_logHandler) {
+        _logHandler([NSString stringWithFormat:@"ScreenB viewIsAppearing animated=%@ focusTiming=%@",
+                     animated ? @"YES" : @"NO",
+                     FocusTimingDescription(_focusTiming)]);
+    }
+
+    if (_focusTiming == FocusTimingViewIsAppearing) {
+        if (_logHandler) {
+            _logHandler(@"viewIsAppearing becomeFirstResponder");
+        }
+        [_textField becomeFirstResponder];
+    }
+}
+
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
 
+    if (_logHandler) {
+        _logHandler([NSString stringWithFormat:@"ScreenB viewDidAppear animated=%@ focusTiming=%@",
+                     animated ? @"YES" : @"NO",
+                     FocusTimingDescription(_focusTiming)]);
+    }
+
     if (_focusTiming == FocusTimingViewDidAppear) {
+        if (_logHandler) {
+            _logHandler(@"viewDidAppear becomeFirstResponder");
+        }
         [_textField becomeFirstResponder];
     }
 }
